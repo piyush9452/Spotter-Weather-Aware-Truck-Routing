@@ -22,6 +22,9 @@ log = logging.getLogger("routing")
 ROUTE_COUNT = 3
 MAX_DETOUR_RATIO = 1.6  # reject alternatives > 60% longer than the primary route
 MAX_OVERLAP = 0.85  # reject alternatives sharing > 85% of their path with an existing one
+# OSRM's public server only has a car profile. Commercial trucks are typically
+# speed-governed, so no segment is driven faster than this (affects ETAs + travel time).
+TRUCK_MAX_SPEED_MPH = 65.0
 
 
 class RoutingError(Exception):
@@ -106,25 +109,32 @@ def _parse(route: dict, source: str) -> RoadRoute:
         ]
         total_d = sum(seg_dist) or 1.0
         seg_time = [route["duration"] * d / total_d for d in seg_dist]
+    seg_time = truck_segment_times(seg_dist, seg_time)
     return RoadRoute(
         coords=coords,
         seg_dist_mi=seg_dist,
         seg_time_s=seg_time,
         distance_mi=route["distance"] / geo.METERS_PER_MILE,
-        duration_s=route["duration"],
+        duration_s=sum(seg_time),
         source=source,
         roads=roads,
     )
 
 
-def _request(session: requests.Session, points: list[tuple[float, float]], alternatives: bool) -> list[dict]:
+def truck_segment_times(seg_dist_mi: list[float], seg_time_s: list[float]) -> list[float]:
+    """Slow any segment the car profile drives faster than TRUCK_MAX_SPEED_MPH."""
+    return [max(t, d / TRUCK_MAX_SPEED_MPH * 3600) for d, t in zip(seg_dist_mi, seg_time_s)]
+
+
+def _request(session: requests.Session, points: list[tuple[float, float]], alternatives: bool, detail: bool = True) -> list[dict]:
+    """`detail=False` returns a simplified geometry only — cheap, used to screen via-point candidates."""
     path = ";".join(f"{lon:.6f},{lat:.6f}" for lat, lon in points)
     url = f"{settings.OSRM_BASE_URL}/route/v1/driving/{path}"
     params = {
-        "overview": "full",
+        "overview": "full" if detail else "simplified",
         "geometries": "geojson",
-        "annotations": "distance,duration",
-        "steps": "true",
+        "annotations": "distance,duration" if detail else "false",
+        "steps": "true" if detail else "false",
         "alternatives": "3" if alternatives else "false",
     }
     resp = session.get(url, params=params, timeout=settings.HTTP_TIMEOUT_SECONDS)
@@ -149,61 +159,77 @@ def _is_distinct(candidate: RoadRoute, existing: list[RoadRoute]) -> bool:
     return True
 
 
+# Via-point candidates (fraction along the corridor, perpendicular offset), nearest first.
+VIA_OFFSETS = ((0.5, 0.12), (0.5, -0.12), (0.35, 0.2), (0.65, -0.2), (0.5, 0.25), (0.5, -0.25))
+
+
 def get_routes(origin: tuple[float, float], destination: tuple[float, float]) -> list[RoadRoute]:
     session = _session()
-    try:
-        raw = _request(session, [origin, destination], alternatives=True)
-    except requests.RequestException as exc:
-        raise RoutingError("Could not reach the routing service. Check your connection and retry.") from exc
+    vias = [geo.offset_point(*origin, *destination, along, perp) for along, perp in VIA_OFFSETS]
 
-    routes: list[RoadRoute] = []
-    for i, r in enumerate(raw):
-        rr = _parse(r, "primary" if i == 0 else "osrm-alternative")
-        if not routes or _is_distinct(rr, routes):
-            routes.append(rr)
-        if len(routes) == ROUTE_COUNT:
-            return routes
-
-    primary = routes[0]
-    # Via-point candidates: perpendicular offsets around the corridor, nearest first.
-    offsets = [(0.5, 0.12), (0.5, -0.12), (0.35, 0.2), (0.65, -0.2), (0.5, 0.25), (0.5, -0.25)]
-    vias = [geo.offset_point(*origin, *destination, along, perp) for along, perp in offsets]
-
-    def fetch(via: tuple[float, float]) -> RoadRoute | None:
+    def screen(via: tuple[float, float]) -> tuple[tuple[float, float], RoadRoute] | None:
         try:
-            r = _request(session, [origin, via, destination], alternatives=False)[0]
+            r = _request(session, [origin, via, destination], alternatives=False, detail=False)[0]
         except (RoutingError, requests.RequestException) as exc:
             log.info("via-point candidate failed: %s", exc)
             return None
-        return _parse(r, "via-waypoint")
+        return via, _parse(r, "via-waypoint")
 
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        candidates = [c for c in pool.map(fetch, vias) if c is not None]
+    # The main request (with OSRM alternatives) and the cheap via-point screening run in
+    # parallel; the screening results are only used if OSRM returns < 3 distinct routes.
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        main = pool.submit(_request, session, [origin, destination], True)
+        screened = [pool.submit(screen, v) for v in vias]
+        try:
+            raw = main.result()
+        except requests.RequestException as exc:
+            for f in screened:
+                f.cancel()
+            raise RoutingError("Could not reach the routing service. Check your connection and retry.") from exc
 
-    candidates.sort(key=lambda c: c.duration_s)
-    for cand in candidates:
-        if len(routes) == ROUTE_COUNT:
+        routes: list[RoadRoute] = []
+        for i, r in enumerate(raw):
+            rr = _parse(r, "primary" if i == 0 else "osrm-alternative")
+            if not routes or _is_distinct(rr, routes):
+                routes.append(rr)
+        if len(routes) >= ROUTE_COUNT:
+            for f in screened:
+                f.cancel()
+            return routes[:ROUTE_COUNT]
+        candidates = [res for f in screened if (res := f.result()) is not None]
+
+    primary = routes[0]
+    candidates.sort(key=lambda c: c[1].duration_s)
+    chosen: list[tuple[tuple[float, float], RoadRoute]] = []
+    for via, cand in candidates:
+        if len(routes) + len(chosen) == ROUTE_COUNT:
             break
-        if cand.distance_mi > primary.distance_mi * MAX_DETOUR_RATIO:
+        if cand.distance_mi > primary.distance_mi * MAX_DETOUR_RATIO or _has_backtrack(cand):
             continue
-        if _has_backtrack(cand):
-            continue
-        if _is_distinct(cand, routes):
-            routes.append(cand)
-
-    if len(routes) < ROUTE_COUNT:
+        if _is_distinct(cand, routes + [c for _, c in chosen]):
+            chosen.append((via, cand))
+    if len(routes) + len(chosen) < ROUTE_COUNT:
         # Relax the distinctness requirement rather than return fewer than three options.
-        for cand in candidates:
-            if len(routes) == ROUTE_COUNT:
+        for via, cand in candidates:
+            if len(routes) + len(chosen) == ROUTE_COUNT:
                 break
-            if all(abs(cand.distance_mi - r.distance_mi) > 0.5 for r in routes):
-                routes.append(cand)
-
-    if len(routes) < ROUTE_COUNT:
+            if (via, cand) not in chosen and all(abs(cand.distance_mi - r.distance_mi) > 0.5 for r in routes + [c for _, c in chosen]):
+                chosen.append((via, cand))
+    if len(routes) + len(chosen) < ROUTE_COUNT:
         raise RoutingError(
-            f"Only {len(routes)} distinct route(s) could be found between these locations. "
+            f"Only {len(routes) + len(chosen)} distinct route(s) could be found between these locations. "
             "Try locations that are further apart."
         )
+
+    # Fetch full detail (per-segment durations, road names) only for the chosen candidates.
+    def detail(via: tuple[float, float]) -> RoadRoute:
+        return _parse(_request(session, [origin, via, destination], alternatives=False)[0], "via-waypoint")
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            routes += list(pool.map(detail, [via for via, _ in chosen]))
+    except requests.RequestException as exc:
+        raise RoutingError("Could not reach the routing service. Check your connection and retry.") from exc
     return routes
 
 

@@ -282,6 +282,21 @@ def best_departure(routes: list[dict], recs: list[dict]) -> dict | None:
     }
 
 
+def sample(series: weather.HourlySeries, ts: float) -> tuple | None:
+    """Weather at a timestamp: (wind, gust, rain, snow, temp, code), or None if unavailable.
+
+    Wind/temperature/code use the nearest hour; rain and snow use the hourly total that
+    covers the timestamp (see HourlySeries.accum_index).
+    """
+    i, j = series.instant_index(ts), series.accum_index(ts)
+    if i is None or j is None:
+        return None
+    wind, rain, snow = series.wind[i], series.rain[j], series.snow[j]
+    if wind is None or rain is None or snow is None:
+        return None
+    return wind, series.gust[i], rain, snow, series.temp[i], series.code[i]
+
+
 def run_analysis(origin: Place, destination: Place, departure: datetime, load_lbs: float, interval_mi: int) -> dict:
     window = settings.FORECAST_WINDOW_HOURS
     road_routes = routing.get_routes((origin.lat, origin.lon), (destination.lat, destination.lon))
@@ -290,36 +305,47 @@ def run_analysis(origin: Place, destination: Place, departure: datetime, load_lb
     per_route_cps = [place_checkpoints(rr, interval_mi) for rr in road_routes]
     max_eta = max(cps[-1].eta_s for cps in per_route_cps)
     points = [(cp.lat, cp.lon) for cps in per_route_cps for cp in cps]
-    series_by_point = weather.get_hourly(points, dep_ts, dep_ts + window * 3600 + int(math.ceil(max_eta)))
+    field = weather.get_hourly(points, dep_ts, dep_ts + window * 3600 + int(math.ceil(max_eta)))
 
     routes: list[dict] = []
     for rid, rr, cps in zip(ROUTE_IDS, road_routes, per_route_cps):
         cp_dicts = []
         for cp in cps:
-            series = series_by_point[weather.snap(cp.lat, cp.lon)]
+            series = field.at(cp.lat, cp.lon)
+            # `forecast`: conditions when the truck reaches this checkpoint, for a departure
+            # delayed by h hours (h = 0..window). This drives all scoring.
             fc = {k: [] for k in ("wind", "gust", "rain", "snow", "temp", "code", "risk", "weather_risk")}
+            # `snapshot`: conditions at this checkpoint at clock time departure + h, independent
+            # of the truck's position — a plain corridor forecast for the heatmap.
+            snap = {k: [] for k in ("wind", "rain", "snow", "risk")}
             components = []
             for h in range(window + 1):
-                idx = series.index_for(dep_ts + h * 3600 + cp.eta_s)
-                vals = None
-                if idx is not None:
-                    vals = (series.wind[idx], series.gust[idx], series.rain[idx], series.snow[idx], series.temp[idx], series.code[idx])
-                if vals is None or vals[0] is None or vals[2] is None or vals[3] is None:
+                vals = sample(series, dep_ts + h * 3600 + cp.eta_s)
+                if vals is None:
                     for k in fc:
                         fc[k].append(None)
                     components.append("----")
-                    continue
-                wind, gust, rain, snow, temp, code = vals
-                a = assess(wind, rain, snow, load_lbs)
-                fc["wind"].append(_r(wind, 1))
-                fc["gust"].append(_r(gust, 1))
-                fc["rain"].append(_r(rain, 3))
-                fc["snow"].append(_r(snow, 3))
-                fc["temp"].append(_r(temp, 0))
-                fc["code"].append(code)
-                fc["risk"].append(int(a.overall))
-                fc["weather_risk"].append(int(a.weather))
-                components.append(f"{int(a.wind)}{int(a.rain)}{int(a.snow)}{int(a.load)}")
+                else:
+                    wind, gust, rain, snow, temp, code = vals
+                    a = assess(wind, rain, snow, load_lbs)
+                    fc["wind"].append(_r(wind, 1))
+                    fc["gust"].append(_r(gust, 1))
+                    fc["rain"].append(_r(rain, 3))
+                    fc["snow"].append(_r(snow, 3))
+                    fc["temp"].append(_r(temp, 0))
+                    fc["code"].append(code)
+                    fc["risk"].append(int(a.overall))
+                    fc["weather_risk"].append(int(a.weather))
+                    components.append(f"{int(a.wind)}{int(a.rain)}{int(a.snow)}{int(a.load)}")
+                sv = sample(series, dep_ts + h * 3600)
+                if sv is None:
+                    for k in snap:
+                        snap[k].append(None)
+                else:
+                    snap["wind"].append(_r(sv[0], 1))
+                    snap["rain"].append(_r(sv[2], 3))
+                    snap["snow"].append(_r(sv[3], 3))
+                    snap["risk"].append(int(assess(sv[0], sv[2], sv[3], load_lbs).overall))
             fc["components"] = "".join(components)
             cp_dicts.append(
                 {
@@ -332,6 +358,7 @@ def run_analysis(origin: Place, destination: Place, departure: datetime, load_lb
                     "eta_hours": round(cp.eta_s / 3600, 3),
                     "road": cp.road,
                     "forecast": fc,
+                    "snapshot": snap,
                 }
             )
         route = {
@@ -363,7 +390,8 @@ def run_analysis(origin: Place, destination: Place, departure: datetime, load_lb
         "recommendations": recs,
         "best_departure": best_departure(routes, recs),
         "sources": {
-            "routing": "OSRM (driving profile)",
+            "routing": f"OSRM, truck speed capped at {routing.TRUCK_MAX_SPEED_MPH:.0f} mph",
             "weather": "Open-Meteo hourly forecast",
+            "weather_grid_deg": field.grid,
         },
     }

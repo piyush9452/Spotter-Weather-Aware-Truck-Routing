@@ -1,16 +1,16 @@
 import L from 'leaflet'
 import { Crosshair, Layers, Map as MapIcon, Minus, Plus, Star } from 'lucide-react'
-import { memo, useEffect, useMemo, useRef, useState } from 'react'
-import { CircleMarker, MapContainer, Marker, Polyline, TileLayer, Tooltip, useMap } from 'react-leaflet'
-import { arrivalAt, fmtDayTime, fmtNum, shortPlace } from '../../lib/format'
-import { boundsOf, segmentsByCheckpoint } from '../../lib/geometry'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { CircleMarker, MapContainer, Marker, TileLayer, Tooltip, useMap } from 'react-leaflet'
+import { arrivalAt, fmtDayTime, fmtDuration, fmtNum, shortPlace } from '../../lib/format'
+import { boundsOf } from '../../lib/geometry'
 import { HEAT_METRICS, ROUTE_COLORS, riskMeta } from '../../lib/risk'
 import { BASE_MAPS, useSettings } from '../../lib/settings'
 import { useAnalysis } from '../../state/AnalysisContext'
 import { Segmented, cx } from '../ui'
-import { CheckpointTooltip } from './CheckpointTooltip'
 import { HeatLayer, heatColor } from './HeatLayer'
 import { MapLegend } from './MapLegend'
+import { CheckpointLayer, GhostRoutesLayer, SelectedRouteLayer } from './MapLayers'
 
 const US_VIEW = { center: [39.5, -96.5], zoom: 4 }
 
@@ -46,77 +46,6 @@ function FitBounds({ routes, signal }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [map, signal])
   return null
-}
-
-/** Background (non-selected) route line with a wide invisible hit area for easy hovering. */
-const GhostRoute = memo(function GhostRoute({ route, hovered, onSelect, onHover }) {
-  const color = ROUTE_COLORS[route.id]
-  const handlers = useMemo(
-    () => ({ click: () => onSelect(route.id), mouseover: () => onHover(route.id), mouseout: () => onHover(null) }),
-    [route.id, onSelect, onHover],
-  )
-  return (
-    <>
-      <Polyline positions={route.geometry} pathOptions={{ color: '#fff', weight: hovered ? 9 : 7, opacity: hovered ? 0.9 : 0.6 }} interactive={false} />
-      <Polyline
-        positions={route.geometry}
-        pathOptions={{ color, weight: hovered ? 5.5 : 4, opacity: hovered ? 0.95 : 0.7, lineCap: 'round' }}
-        interactive={false}
-      />
-      <Polyline positions={route.geometry} pathOptions={{ color, weight: 18, opacity: 0 }} eventHandlers={handlers}>
-        <Tooltip sticky direction="top" className="endpoint-tip" offset={[0, -8]}>
-          {route.name} · {fmtNum(route.distance_miles)} mi — click to select
-        </Tooltip>
-      </Polyline>
-    </>
-  )
-})
-
-function SelectedRoute({ route, hour }) {
-  const pieces = segmentsByCheckpoint(route)
-  return (
-    <>
-      <Polyline positions={route.geometry} pathOptions={{ color: '#0B2530', weight: 10, opacity: 0.18 }} interactive={false} />
-      <Polyline positions={route.geometry} pathOptions={{ color: '#fff', weight: 8, opacity: 1 }} interactive={false} />
-      {pieces.map((p) => (
-        <Polyline
-          key={p.cpIndex}
-          positions={p.latlngs}
-          pathOptions={{ color: riskMeta(route.checkpoints[p.cpIndex].forecast.risk[hour]).color, weight: 5, opacity: 1, lineCap: 'round' }}
-          interactive={false}
-        />
-      ))}
-    </>
-  )
-}
-
-function Checkpoints({ route, hour, selected, focusIndex, analysis, onOpen }) {
-  return route.checkpoints.map((cp) => {
-    const level = cp.forecast.risk[hour]
-    const m = riskMeta(level)
-    const focused = selected && focusIndex === cp.index
-    const isEnd = cp.index === 0 || cp.index === route.checkpoints.length - 1
-    if (isEnd && selected) return null // endpoints have their own markers
-    return (
-      <CircleMarker
-        key={`${route.id}-${cp.index}`}
-        center={[cp.lat, cp.lon]}
-        radius={focused ? 9 : selected ? (level >= 2 ? 6 : 4.5) : level >= 2 ? 4 : 2.5}
-        pathOptions={{
-          color: focused ? '#0B2530' : '#fff',
-          weight: focused ? 3 : selected ? 1.75 : 1,
-          fillColor: m.color,
-          fillOpacity: selected ? 1 : 0.9,
-          opacity: selected ? 1 : 0.9,
-        }}
-        eventHandlers={{ click: () => onOpen(route.id, cp.index) }}
-      >
-        <Tooltip direction="top" offset={[0, -6]} className="spotter-tip" opacity={1}>
-          <CheckpointTooltip analysis={analysis} route={route} cp={cp} hour={hour} />
-        </Tooltip>
-      </CircleMarker>
-    )
-  })
 }
 
 function EtaMarkers({ analysis, route, hour }) {
@@ -195,6 +124,26 @@ function LayersPanel({ layers, setLayers, settings, updateSettings, onClose }) {
           ))}
         </select>
       )}
+      {layers.heat && (
+        <div className="mb-1 mt-1.5">
+          <Segmented
+            size="sm"
+            className="flex w-full"
+            ariaLabel="Heatmap time basis"
+            value={layers.heatMode}
+            onChange={(v) => setLayers((l) => ({ ...l, heatMode: v }))}
+            options={[
+              { value: 'eta', label: 'At truck ETA' },
+              { value: 'clock', label: 'Forecast hour' },
+            ]}
+          />
+          <p className="mt-1 text-[11px] leading-snug text-stone-500">
+            {layers.heatMode === 'eta'
+              ? 'Weather each checkpoint will have when the truck reaches it.'
+              : 'Weather along the whole corridor at the slider\'s clock time.'}
+          </p>
+        </div>
+      )}
       <LayerToggle k="checkpoints" label="Weather checkpoints" layers={layers} setLayers={setLayers} />
       <LayerToggle k="eta" label="ETA markers" layers={layers} setLayers={setLayers} />
       <LayerToggle k="allRoutes" label="Show all routes" layers={layers} setLayers={setLayers} />
@@ -214,32 +163,34 @@ export function RouteMap({ className, showLegend = true, showRouteChips = true }
     checkpoints: true,
     eta: settings.showEtaMarkers,
     allRoutes: true,
+    heatMode: 'eta',
   })
   const base = BASE_MAPS[settings.baseMap] || BASE_MAPS.light
 
-  const heatPoints = useMemo(() => {
-    if (!layers.heat || !analysis) return []
-    const metric = HEAT_METRICS.find((m) => m.key === layers.metric) || HEAT_METRICS[0]
+  const heatRoutes = useMemo(
+    () => routes.filter((r) => layers.allRoutes || r.id === selectedRoute?.id),
+    [routes, layers.allRoutes, selectedRoute?.id],
+  )
+  const heatPositions = useMemo(() => {
+    if (!analysis) return []
     const radius = Math.max(9, analysis.request.interval_miles * 0.75) * 1609.344
-    const pts = []
-    for (const r of routes) {
-      if (!layers.allRoutes && r.id !== selectedRoute?.id) continue
-      for (const cp of r.checkpoints) {
-        const v = cp.forecast[metric.key][hour]
-        if (v == null) continue
-        if (metric.key === 'risk') {
-          pts.push({ lat: cp.lat, lon: cp.lon, color: riskMeta(v).color, opacity: [0.22, 0.4, 0.5, 0.6, 0.7][v], radius })
-        } else {
-          const t = Math.min(1, v / metric.max)
-          if (t < 0.04) continue
-          pts.push({ lat: cp.lat, lon: cp.lon, color: heatColor(metric.key, t), opacity: 0.25 + 0.5 * t, radius })
-        }
-      }
-    }
-    return pts
-  }, [analysis, routes, hour, layers.heat, layers.metric, layers.allRoutes, selectedRoute?.id])
+    return heatRoutes.flatMap((r) => r.checkpoints.map((cp) => ({ lat: cp.lat, lon: cp.lon, radius, cp })))
+  }, [analysis, heatRoutes])
+  const heatStyles = useMemo(() => {
+    const metric = HEAT_METRICS.find((m) => m.key === layers.metric) || HEAT_METRICS[0]
+    const src = layers.heatMode === 'clock' ? 'snapshot' : 'forecast'
+    return heatPositions.map(({ cp }) => {
+      const v = cp[src]?.[metric.key]?.[hour]
+      if (v == null) return null
+      if (metric.key === 'risk') return { color: riskMeta(v).color, opacity: [0.3, 0.45, 0.55, 0.62, 0.72][v] }
+      const t = Math.min(1, v / metric.max)
+      return t < 0.04 ? null : { color: heatColor(metric.key, t), opacity: 0.25 + 0.5 * t }
+    })
+  }, [heatPositions, layers.metric, layers.heatMode, hour])
+  const focusIndex = drawer.open && drawer.routeId === selectedRoute?.id ? drawer.cpIndex : null
+  const onHoverRoute = useCallback((id) => setHoveredRouteId(id), [setHoveredRouteId])
 
-  const others = routes.filter((r) => r.id !== selectedRoute?.id)
+  const others = useMemo(() => routes.filter((r) => r.id !== selectedRoute?.id), [routes, selectedRoute?.id])
   const origin = analysis?.request.origin
   const dest = analysis?.request.destination
 
@@ -262,25 +213,27 @@ export function RouteMap({ className, showLegend = true, showRouteChips = true }
         <TileLayer key={settings.baseMap} url={base.url} attribution={base.attribution} maxNativeZoom={base.maxZoom} />
         {base.labels && <TileLayer key={`${settings.baseMap}-labels`} url={base.labels} maxNativeZoom={base.maxZoom} pane="shadowPane" />}
         {analysis && <FitBounds routes={routes} signal={`${analysis.id}-${fitSignal}`} />}
-        {layers.heat && <HeatLayer points={heatPoints} />}
+        {layers.heat && <HeatLayer positions={heatPositions} styles={heatStyles} />}
 
-        {layers.allRoutes &&
-          others.map((r) => (
-            <GhostRoute key={r.id} route={r} hovered={hoveredRouteId === r.id} onSelect={selectRoute} onHover={setHoveredRouteId} />
-          ))}
-        {selectedRoute && <SelectedRoute key={`${analysis.id}-${selectedRoute.id}`} route={selectedRoute} hour={hour} />}
-
-        {layers.checkpoints && layers.allRoutes &&
-          others.map((r) => (
-            <Checkpoints key={r.id} route={r} hour={hour} selected={false} analysis={analysis} onOpen={openDrawer} />
-          ))}
-        {layers.checkpoints && selectedRoute && (
-          <Checkpoints
-            route={selectedRoute}
+        {layers.allRoutes && (
+          <GhostRoutesLayer
+            routes={others}
             hour={hour}
-            selected
-            focusIndex={drawer.open && drawer.routeId === selectedRoute.id ? drawer.cpIndex : null}
+            hoveredId={hoveredRouteId}
+            recommendedId={recommendation?.route_id}
+            onSelect={selectRoute}
+            onHover={onHoverRoute}
+          />
+        )}
+        {selectedRoute && <SelectedRouteLayer route={selectedRoute} hour={hour} recommended={recommendation?.route_id === selectedRoute.id} />}
+        {layers.checkpoints && selectedRoute && (
+          <CheckpointLayer
             analysis={analysis}
+            routes={routes}
+            selectedId={selectedRoute.id}
+            showOthers={layers.allRoutes}
+            hour={hour}
+            focusIndex={focusIndex}
             onOpen={openDrawer}
           />
         )}
@@ -323,6 +276,9 @@ export function RouteMap({ className, showLegend = true, showRouteChips = true }
               >
                 <span className="h-2.5 w-2.5 rounded-full ring-2 ring-white/70" style={{ background: ROUTE_COLORS[r.id] }} />
                 Route {r.id}
+                <span className={cx('hidden font-normal tabular sm:inline', active ? 'text-slate-300' : 'text-stone-500')}>
+                  {fmtDuration(r.duration_hours)} · {fmtNum(r.summaries[hour].severe_miles)} sev mi
+                </span>
                 {rec && <Star className={cx('h-3 w-3', active ? 'fill-brand-300 text-brand-300' : 'fill-brand-600 text-brand-600')} aria-label="Recommended" />}
               </button>
             )
@@ -367,7 +323,7 @@ export function RouteMap({ className, showLegend = true, showRouteChips = true }
         <LayersPanel layers={layers} setLayers={setLayers} settings={settings} updateSettings={updateSettings} onClose={() => setLayersOpen(false)} />
       )}
 
-      {showLegend && analysis && <MapLegend metric={layers.heat ? layers.metric : null} />}
+      {showLegend && analysis && <MapLegend metric={layers.heat ? layers.metric : null} mode={layers.heatMode} />}
 
       {/* Empty + loading overlays */}
       {!analysis && status !== 'loading' && (

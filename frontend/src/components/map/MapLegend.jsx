@@ -8,7 +8,7 @@ function gradientCss(metric) {
   return `linear-gradient(90deg, ${stops.join(', ')})`
 }
 
-export function MapLegend({ metric }) {
+export function MapLegend({ metric, mode }) {
   const [open, setOpen] = useState(true)
   const m = HEAT_METRICS.find((x) => x.key === metric)
   return (
@@ -34,7 +34,7 @@ export function MapLegend({ metric }) {
           {m && (
             <div>
               <div className="mb-1 flex justify-between text-[10.5px] text-stone-500">
-                <span>Heatmap · {m.label}</span>
+                <span>Heatmap · {m.label} · {mode === 'clock' ? 'forecast hour' : 'at truck ETA'}</span>
                 <span>{m.key === 'risk' ? 'Low → No Travel' : `0 → ${m.max}+ ${m.unit}`}</span>
               </div>
               <div className="h-1.5 w-full min-w-[180px] rounded-full" style={{ background: gradientCss(m.key) }} />

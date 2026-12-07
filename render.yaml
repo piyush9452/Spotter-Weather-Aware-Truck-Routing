@@ -1,0 +1,12 @@
+# One-click deploy on Render: New → Blueprint → select this repo.
+services:
+  - type: web
+    name: spotter-weather-routing
+    runtime: docker
+    plan: free
+    healthCheckPath: /api/status
+    envVars:
+      - key: DJANGO_SECRET_KEY
+        generateValue: true
+      - key: DJANGO_DEBUG
+        value: "0"

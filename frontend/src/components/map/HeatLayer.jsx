@@ -10,11 +10,15 @@ export const HEAT_GRADIENTS = {
   snow: { 0.0: '#cffafe', 0.45: '#22d3ee', 0.7: '#0891b2', 1.0: '#4338ca' },
 }
 
+const renderers = new WeakMap()
 const hex = (h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16))
+const RAMPS = Object.fromEntries(
+  Object.entries(HEAT_GRADIENTS).map(([k, g]) => [k, Object.entries(g).map(([p, c]) => [Number(p), hex(c)])]),
+)
 
 /** Interpolate a colour on a metric's ramp, t in [0, 1]. */
 export function heatColor(metric, t) {
-  const stops = Object.entries(HEAT_GRADIENTS[metric]).map(([p, c]) => [Number(p), hex(c)])
+  const stops = RAMPS[metric]
   for (let i = 1; i < stops.length; i++) {
     if (t <= stops[i][0]) {
       const [p0, c0] = stops[i - 1]
@@ -27,13 +31,16 @@ export function heatColor(metric, t) {
 }
 
 /**
- * Corridor heat glow. Each checkpoint is painted as a soft disc in its *own* colour
- * (no additive blending), so a run of low-risk points never reads as a hot spot.
- * `points`: [{ lat, lon, color, opacity, radius (m) }]
+ * Corridor heat glow. Each checkpoint is a soft disc in its *own* colour (no additive
+ * blending, so a run of low-risk points never reads as a hot spot), drawn on a blurred
+ * canvas pane beneath the routes.
+ *
+ * `positions` [{lat, lon, radius}] create the discs (only when they change);
+ * `styles` [{color, opacity} | null] restyle them in place (every slider step).
  */
-export function HeatLayer({ points }) {
+export function HeatLayer({ positions, styles }) {
   const map = useMap()
-  const groupRef = useRef(null)
+  const circlesRef = useRef([])
 
   useEffect(() => {
     if (!map.getPane('heat')) {
@@ -42,32 +49,26 @@ export function HeatLayer({ points }) {
       pane.style.pointerEvents = 'none'
       pane.style.filter = 'blur(9px)'
     }
-    const renderer = L.canvas({ pane: 'heat', padding: 0.5 })
+    // One renderer (= one canvas) per map, reused across re-mounts.
+    if (!renderers.has(map)) renderers.set(map, L.canvas({ pane: 'heat', padding: 0.5 }))
+    const renderer = renderers.get(map)
     const group = L.layerGroup().addTo(map)
-    group._renderer = renderer
-    groupRef.current = group
+    circlesRef.current = positions.map((p) =>
+      L.circle([p.lat, p.lon], { renderer, pane: 'heat', radius: p.radius, stroke: false, fillOpacity: 0, interactive: false }).addTo(group),
+    )
     return () => {
       group.remove()
-      groupRef.current = null
+      circlesRef.current = []
     }
-  }, [map])
+  }, [map, positions])
 
   useEffect(() => {
-    const group = groupRef.current
-    if (!group) return
-    group.clearLayers()
-    for (const p of points) {
-      L.circle([p.lat, p.lon], {
-        renderer: group._renderer,
-        pane: 'heat',
-        radius: p.radius,
-        stroke: false,
-        fillColor: p.color,
-        fillOpacity: p.opacity,
-        interactive: false,
-      }).addTo(group)
+    const circles = circlesRef.current
+    for (let i = 0; i < circles.length; i++) {
+      const st = styles[i]
+      circles[i].setStyle(st ? { fillColor: st.color, fillOpacity: st.opacity } : { fillOpacity: 0 })
     }
-  }, [points])
+  }, [styles, positions])
 
   return null
 }
