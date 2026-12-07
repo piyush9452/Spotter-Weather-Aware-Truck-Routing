@@ -8,11 +8,14 @@ import { RouteCards } from '../components/routes/RouteCards'
 import { Button, CardHeader } from '../components/ui'
 import { ForecastSlider } from '../components/weather/ForecastSlider'
 import { fmtDayTime, fmtLbs, shortPlace } from '../lib/format'
+import { useMediaQuery } from '../lib/useMediaQuery'
 import { useAnalysis } from '../state/AnalysisContext'
 
 export default function RoutePlanner() {
   const { analysis, status, error, loadAnalysis, selectRoute } = useAnalysis()
   const [params, setParams] = useSearchParams()
+  // Rendered once: beside the form on wide screens, below the route cards otherwise.
+  const wide = useMediaQuery('(min-width: 1280px)')
 
   useEffect(() => {
     const id = params.get('analysis')
@@ -34,9 +37,7 @@ export default function RoutePlanner() {
             <RouteForm />
           </div>
         </section>
-        <div className="hidden xl:block">
-          <RecommendationPanel />
-        </div>
+        {wide && <RecommendationPanel />}
       </div>
 
       <div className="min-w-0 space-y-5">
@@ -77,9 +78,7 @@ export default function RoutePlanner() {
 
         <RouteCards />
 
-        <div className="xl:hidden">
-          <RecommendationPanel />
-        </div>
+        {!wide && <RecommendationPanel />}
       </div>
     </div>
   )
